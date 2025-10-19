@@ -1,6 +1,5 @@
 ;nasm -f bin min_guest.S -o guest.bin
-;truncate -s 4096 guest.bin
-;./vmm
+;./vmm guest.bin
 
 BITS 64
 

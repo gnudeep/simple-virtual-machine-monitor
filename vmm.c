@@ -8,8 +8,9 @@
 #include <unistd.h>    // For close()
 #include <stdint.h>    // For fixed-width integer types
 #include <assert.h>    // For assert()
+#include <sys/stat.h>  // For fstat()
 
-#define GUEST_MEM_SIZE 0x1000  // Size of the guest's memory space
+#define GUEST_PAGE_SIZE 0x1000  // Smallest allocation granularity for guest memory
 #define COUNTER_OFFSET 0x1000   // Example offset (not used directly here)
 
 int main(int argc, char **argv)
@@ -42,8 +43,28 @@ int main(int argc, char **argv)
         exit(1);
     }
 
+    // Open the guest binary for reading
+    FILE *f = fopen(guest_path, "rb");
+    if (!f)
+    {
+        perror("fopen guest binary");
+        exit(1);
+    }
+
+    struct stat st = {0};
+    if (fstat(fileno(f), &st) < 0)
+    {
+        perror("fstat guest binary");
+        exit(1);
+    }
+
+    size_t guest_image_size = (size_t)st.st_size;
+    size_t guest_mem_size = guest_image_size
+                                ? ((guest_image_size + GUEST_PAGE_SIZE - 1) / GUEST_PAGE_SIZE) * GUEST_PAGE_SIZE
+                                : GUEST_PAGE_SIZE;
+
     // Allocate memory for the guest
-    void *guest_mem = mmap(NULL, GUEST_MEM_SIZE, PROT_READ | PROT_WRITE,
+    void *guest_mem = mmap(NULL, guest_mem_size, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (guest_mem == MAP_FAILED)
     {
@@ -55,7 +76,7 @@ int main(int argc, char **argv)
     struct kvm_userspace_memory_region region = {
         .slot = 0,                     // Memory slot ID
         .guest_phys_addr = 0x0000,     // Guest physical address
-        .memory_size = GUEST_MEM_SIZE, // Size of the memory region
+        .memory_size = guest_mem_size, // Size of the memory region
         .userspace_addr = (uintptr_t)guest_mem, // Pointer to the memory
     };
     ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region);
@@ -80,29 +101,23 @@ int main(int argc, char **argv)
         exit(1);
     }
 
-    // Open the guest binary for reading
-    FILE *f = fopen(guest_path, "rb");
-    if (!f)
-    {
-        perror("fopen guest binary");
-        exit(1);
-    }
-
     // Load the guest binary into the allocated guest memory
-    size_t bytes_read = fread(guest_mem, 1, GUEST_MEM_SIZE, f);
-    if (bytes_read == 0 && ferror(f))
+    size_t bytes_read = fread(guest_mem, 1, guest_image_size, f);
+    if (bytes_read != guest_image_size)
     {
-        perror("fread error");
+        if (ferror(f))
+        {
+            perror("fread error");
+        }
+        else
+        {
+            fprintf(stderr, "Unexpected EOF while reading %s.\n", guest_path);
+        }
         exit(1);
     }
-    if (!feof(f))
+    if (guest_mem_size > guest_image_size)
     {
-        fprintf(stderr, "Guest image %s exceeds %zu bytes.\n", guest_path, (size_t)GUEST_MEM_SIZE);
-        exit(1);
-    }
-    if (bytes_read < GUEST_MEM_SIZE)
-    {
-        memset((uint8_t *)guest_mem + bytes_read, 0, GUEST_MEM_SIZE - bytes_read);
+        memset((uint8_t *)guest_mem + guest_image_size, 0, guest_mem_size - guest_image_size);
     }
     fclose(f);
 
