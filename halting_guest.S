@@ -1,6 +1,6 @@
 ;nasm -f bin min_guest.S -o guest.bin
 ;truncate -s 4096 guest.bin
-;./kvm_example
+;./vmm
 
 BITS 64
 
@@ -27,4 +27,3 @@ _start:
     times 64 db 0x0f, 0x0b ; more ud2 padding
 
 section .data
-

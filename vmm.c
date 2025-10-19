@@ -1,19 +1,31 @@
-#include <stdio.h>   // Standard I/O functions
-#include <stdlib.h>  // For exit, etc.
-#include <fcntl.h>   // For open()
+#include <stdio.h>     // Standard I/O functions
+#include <stdlib.h>    // For exit, etc.
+#include <fcntl.h>     // For open()
 #include <sys/ioctl.h> // For ioctl()
 #include <sys/mman.h>  // For mmap()
 #include <linux/kvm.h> // KVM definitions
-#include <string.h>  // For memset()
-#include <unistd.h>  // For close()
-#include <stdint.h>  // For fixed-width integer types
-#include <assert.h>  // For assert()
+#include <string.h>    // For memset()
+#include <unistd.h>    // For close()
+#include <stdint.h>    // For fixed-width integer types
+#include <assert.h>    // For assert()
 
 #define GUEST_MEM_SIZE 0x1000  // Size of the guest's memory space
 #define COUNTER_OFFSET 0x1000   // Example offset (not used directly here)
 
-int main()
+int main(int argc, char **argv)
 {
+    const char *guest_path = "guest.bin";
+
+    if (argc > 2)
+    {
+        fprintf(stderr, "Usage: %s [guest_image.bin]\n", argv[0]);
+        exit(1);
+    }
+    if (argc == 2)
+    {
+        guest_path = argv[1];
+    }
+
     // Open the KVM device for virtualization
     int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
     if (kvm < 0)
@@ -69,18 +81,28 @@ int main()
     }
 
     // Open the guest binary for reading
-    FILE *f = fopen("guest.bin", "rb");
+    FILE *f = fopen(guest_path, "rb");
     if (!f)
     {
-        perror("fopen guest.bin");
+        perror("fopen guest binary");
         exit(1);
     }
 
     // Load the guest binary into the allocated guest memory
-    if (fread(guest_mem, 1, GUEST_MEM_SIZE, f) != GUEST_MEM_SIZE)
+    size_t bytes_read = fread(guest_mem, 1, GUEST_MEM_SIZE, f);
+    if (bytes_read == 0 && ferror(f))
     {
         perror("fread error");
         exit(1);
+    }
+    if (!feof(f))
+    {
+        fprintf(stderr, "Guest image %s exceeds %zu bytes.\n", guest_path, (size_t)GUEST_MEM_SIZE);
+        exit(1);
+    }
+    if (bytes_read < GUEST_MEM_SIZE)
+    {
+        memset((uint8_t *)guest_mem + bytes_read, 0, GUEST_MEM_SIZE - bytes_read);
     }
     fclose(f);
 
