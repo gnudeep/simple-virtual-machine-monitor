@@ -7,11 +7,43 @@
 #include <string.h>    // For memset()
 #include <unistd.h>    // For close()
 #include <stdint.h>    // For fixed-width integer types
-#include <assert.h>    // For assert()
 #include <sys/stat.h>  // For fstat()
 
 #define GUEST_PAGE_SIZE 0x1000  // Smallest allocation granularity for guest memory
-#define COUNTER_OFFSET 0x1000   // Example offset (not used directly here)
+#define REAL_MODE_LIMIT 0x10000 // A real-mode segment (and SP) covers 64 KiB
+#define MAX_DEVICE_EXITS 16     // Stop after this many I/O + MMIO exits (looping guests)
+#define MMIO_READ_VALUE 0x00    // Byte pattern returned to the guest for MMIO reads
+#define IO_READ_VALUE 0xff      // Byte pattern returned for IN (like an empty ISA bus)
+
+// Print the failing call and terminate; used for setup steps that cannot recover.
+static void die(const char *what)
+{
+    perror(what);
+    exit(1);
+}
+
+// Decode a little-endian buffer of 1, 2, 4 or 8 bytes into an integer.
+static uint64_t le_value(const uint8_t *data, uint32_t len)
+{
+    uint64_t value = 0;
+    for (uint32_t i = 0; i < len && i < 8; i++)
+    {
+        value |= (uint64_t)data[i] << (8 * i);
+    }
+    return value;
+}
+
+static void print_rip(int vcpu)
+{
+    struct kvm_regs regs;
+    if (ioctl(vcpu, KVM_GET_REGS, &regs) < 0)
+    {
+        perror("KVM_GET_REGS");
+        return;
+    }
+    printf("  rip=0x%llx rax=0x%llx rcx=0x%llx rdx=0x%llx\n",
+           regs.rip, regs.rax, regs.rcx, regs.rdx);
+}
 
 int main(int argc, char **argv)
 {
@@ -31,7 +63,14 @@ int main(int argc, char **argv)
     int kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
     if (kvm < 0)
     {
-        perror("open /dev/kvm");
+        die("open /dev/kvm");
+    }
+
+    // The KVM API version has been 12 since Linux 2.6.22; anything else is unsupported
+    int api_version = ioctl(kvm, KVM_GET_API_VERSION, 0);
+    if (api_version != KVM_API_VERSION)
+    {
+        fprintf(stderr, "KVM API version %d, expected %d\n", api_version, KVM_API_VERSION);
         exit(1);
     }
 
@@ -39,23 +78,20 @@ int main(int argc, char **argv)
     int vm = ioctl(kvm, KVM_CREATE_VM, 0);
     if (vm < 0)
     {
-        perror("KVM_CREATE_VM");
-        exit(1);
+        die("KVM_CREATE_VM");
     }
 
     // Open the guest binary for reading
     FILE *f = fopen(guest_path, "rb");
     if (!f)
     {
-        perror("fopen guest binary");
-        exit(1);
+        die("fopen guest binary");
     }
 
     struct stat st = {0};
     if (fstat(fileno(f), &st) < 0)
     {
-        perror("fstat guest binary");
-        exit(1);
+        die("fstat guest binary");
     }
 
     size_t guest_image_size = (size_t)st.st_size;
@@ -63,42 +99,12 @@ int main(int argc, char **argv)
                                 ? ((guest_image_size + GUEST_PAGE_SIZE - 1) / GUEST_PAGE_SIZE) * GUEST_PAGE_SIZE
                                 : GUEST_PAGE_SIZE;
 
-    // Allocate memory for the guest
+    // Allocate memory for the guest (anonymous mappings are already zero-filled)
     void *guest_mem = mmap(NULL, guest_mem_size, PROT_READ | PROT_WRITE,
                            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (guest_mem == MAP_FAILED)
     {
-        perror("mmap");
-        exit(1);
-    }
-
-    // Set up the userspace memory region for the VM
-    struct kvm_userspace_memory_region region = {
-        .slot = 0,                     // Memory slot ID
-        .guest_phys_addr = 0x0000,     // Guest physical address
-        .memory_size = guest_mem_size, // Size of the memory region
-        .userspace_addr = (uintptr_t)guest_mem, // Pointer to the memory
-    };
-    ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region);
-
-    // Create a virtual CPU
-    int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
-    if (vcpu < 0)
-    {
-        perror("KVM_CREATE_VCPU");
-        exit(1);
-    }
-
-    // Query the required size for mapping the VCPU state
-    size_t vcpu_mmap_size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-
-    // Map the shared VCPU state into this process
-    struct kvm_run *run = mmap(NULL, vcpu_mmap_size, PROT_READ | PROT_WRITE,
-                               MAP_SHARED, vcpu, 0);
-    if (run == MAP_FAILED)
-    {
-        perror("mmap vcpu");
-        exit(1);
+        die("mmap guest memory");
     }
 
     // Load the guest binary into the allocated guest memory
@@ -107,7 +113,7 @@ int main(int argc, char **argv)
     {
         if (ferror(f))
         {
-            perror("fread error");
+            perror("fread guest binary");
         }
         else
         {
@@ -115,86 +121,184 @@ int main(int argc, char **argv)
         }
         exit(1);
     }
-    if (guest_mem_size > guest_image_size)
-    {
-        memset((uint8_t *)guest_mem + guest_image_size, 0, guest_mem_size - guest_image_size);
-    }
     fclose(f);
 
-    // Initialize the guest registers before running
-    struct kvm_regs regs = {
-        .rip = 0x0,    // Start instruction pointer at 0
-        .rax = 2,      // Example register value
-        .rbx = 2,      // Example register value
-        .rflags = 0x2, // Bit 1 must always be set for the CPU
+    // Back guest physical addresses [0, guest_mem_size) with our buffer.
+    // Accesses above that range have no RAM behind them and exit as KVM_EXIT_MMIO.
+    struct kvm_userspace_memory_region region = {
+        .slot = 0,                              // Memory slot ID
+        .guest_phys_addr = 0x0000,              // Guest physical address
+        .memory_size = guest_mem_size,          // Size of the memory region
+        .userspace_addr = (uintptr_t)guest_mem, // Pointer to the memory
     };
+    if (ioctl(vm, KVM_SET_USER_MEMORY_REGION, &region) < 0)
+    {
+        die("KVM_SET_USER_MEMORY_REGION");
+    }
 
-    // Clear the regs structure for safety
-    memset(&regs, 0, sizeof(regs));
+    // Create a virtual CPU
+    int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+    if (vcpu < 0)
+    {
+        die("KVM_CREATE_VCPU");
+    }
 
-    // Apply the register configuration
-    ioctl(vcpu, KVM_SET_REGS, &regs);
+    // Query the required size for mapping the VCPU state
+    int vcpu_mmap_size = ioctl(kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
+    if (vcpu_mmap_size < (int)sizeof(struct kvm_run))
+    {
+        die("KVM_GET_VCPU_MMAP_SIZE");
+    }
 
-    // Retrieve the system registers
+    // Map the shared VCPU state (struct kvm_run) into this process
+    struct kvm_run *run = mmap(NULL, (size_t)vcpu_mmap_size, PROT_READ | PROT_WRITE,
+                               MAP_SHARED, vcpu, 0);
+    if (run == MAP_FAILED)
+    {
+        die("mmap vcpu");
+    }
+
+    // A fresh vCPU starts in 16-bit real mode (CR0.PE = 0), so guests are
+    // assembled with BITS 16. Point every segment at physical address 0 so
+    // that guest offsets equal guest physical addresses.
     struct kvm_sregs sregs;
-    ioctl(vcpu, KVM_GET_SREGS, &sregs);
+    if (ioctl(vcpu, KVM_GET_SREGS, &sregs) < 0)
+    {
+        die("KVM_GET_SREGS");
+    }
+    struct kvm_segment *segs[] = {&sregs.cs, &sregs.ds, &sregs.es,
+                                  &sregs.fs, &sregs.gs, &sregs.ss};
+    for (size_t i = 0; i < sizeof(segs) / sizeof(segs[0]); i++)
+    {
+        segs[i]->base = 0;
+        segs[i]->selector = 0;
+    }
+    if (ioctl(vcpu, KVM_SET_SREGS, &sregs) < 0)
+    {
+        die("KVM_SET_SREGS");
+    }
 
-    // Configure a simple code segment so the CPU can execute instructions
-    sregs.cs.base = 0;
-    sregs.cs.selector = 0;
+    // Initialize the guest registers before running
+    struct kvm_regs regs;
+    memset(&regs, 0, sizeof(regs));
+    regs.rip = 0x0;    // Start executing at the first byte of the image
+    regs.rflags = 0x2; // Bit 1 is reserved and must always be set
+    // Stack grows down from the top of guest RAM (capped to the 64 KiB a real-mode SP can reach)
+    regs.rsp = guest_mem_size < REAL_MODE_LIMIT ? guest_mem_size : REAL_MODE_LIMIT - 2;
+    if (ioctl(vcpu, KVM_SET_REGS, &regs) < 0)
+    {
+        die("KVM_SET_REGS");
+    }
 
-    // Apply the system register configuration
-    ioctl(vcpu, KVM_SET_SREGS, &sregs);
+    printf("Loaded %s (%zu bytes) into %zu bytes of guest RAM.\n",
+           guest_path, guest_image_size, guest_mem_size);
 
     // Main loop to run the guest
-    while (1)
+    int device_exits = 0;
+    int running = 1;
+    while (running)
     {
-        // Run the guest
-        // The KVM_RUN ioctl will block until the guest exits
-        // or an error occurs
+        // KVM_RUN blocks until the guest exits or an error occurs
         if (ioctl(vcpu, KVM_RUN, 0) < 0)
         {
             perror("KVM_RUN");
             break;
         }
-        // Handle exits from the guest
-        if (run->exit_reason == KVM_EXIT_HLT)
+
+        switch (run->exit_reason)
         {
-            printf("VM Halted(KVM_EXIT_HLT).\n");
+        case KVM_EXIT_HLT:
+            printf("VM halted (KVM_EXIT_HLT).\n");
+            print_rip(vcpu);
+            running = 0;
+            break;
+
+        case KVM_EXIT_IO:
+        {
+            // The data for port I/O lives inside the kvm_run mapping at data_offset
+            uint8_t *data = (uint8_t *)run + run->io.data_offset;
+            uint32_t bytes = (uint32_t)run->io.size * run->io.count;
+            if (run->io.direction == KVM_EXIT_IO_OUT)
+            {
+                printf("I/O exit (KVM_EXIT_IO): OUT port=0x%x size=%u value=0x%llx\n",
+                       run->io.port, run->io.size,
+                       (unsigned long long)le_value(data, run->io.size));
+            }
+            else
+            {
+                // Satisfy the IN; KVM copies this into the guest register on the next KVM_RUN
+                memset(data, IO_READ_VALUE, bytes);
+                printf("I/O exit (KVM_EXIT_IO): IN  port=0x%x size=%u -> 0x%llx\n",
+                       run->io.port, run->io.size,
+                       (unsigned long long)le_value(data, run->io.size));
+            }
             break;
         }
-        else if (run->exit_reason == KVM_EXIT_INTERNAL_ERROR)
-        {
-            // Handle internal errors
-            printf("Internal error(KVM_EXIT_INTERNAL_ERROR): %d\n", run->internal.suberror);
+
+        case KVM_EXIT_MMIO:
+            if (run->mmio.is_write)
+            {
+                printf("MMIO exit (KVM_EXIT_MMIO): write addr=0x%llx len=%u value=0x%llx\n",
+                       run->mmio.phys_addr, run->mmio.len,
+                       (unsigned long long)le_value(run->mmio.data, run->mmio.len));
+            }
+            else
+            {
+                // Satisfy the read; KVM completes the guest instruction on the next KVM_RUN
+                memset(run->mmio.data, MMIO_READ_VALUE, sizeof(run->mmio.data));
+                printf("MMIO exit (KVM_EXIT_MMIO): read  addr=0x%llx len=%u -> 0x%llx\n",
+                       run->mmio.phys_addr, run->mmio.len,
+                       (unsigned long long)le_value(run->mmio.data, run->mmio.len));
+            }
+            break;
+
+        case KVM_EXIT_SHUTDOWN:
+            // Usually a triple fault, e.g. the guest ran off the end of its code
+            printf("VM shutdown (KVM_EXIT_SHUTDOWN).\n");
+            print_rip(vcpu);
+            running = 0;
+            break;
+
+        case KVM_EXIT_FAIL_ENTRY:
+            printf("VM entry failed (KVM_EXIT_FAIL_ENTRY): hardware reason=0x%llx\n",
+                   (unsigned long long)run->fail_entry.hardware_entry_failure_reason);
+            running = 0;
+            break;
+
+        case KVM_EXIT_INTERNAL_ERROR:
+            printf("Internal error (KVM_EXIT_INTERNAL_ERROR): suberror=%u\n",
+                   run->internal.suberror);
+            print_rip(vcpu);
+            running = 0;
+            break;
+
+        case KVM_EXIT_EXCEPTION:
+            printf("Exception (KVM_EXIT_EXCEPTION): vector=%u error_code=%u\n",
+                   run->ex.exception, run->ex.error_code);
+            print_rip(vcpu);
+            running = 0;
+            break;
+
+        default:
+            printf("Unhandled exit: reason=%u\n", run->exit_reason);
+            print_rip(vcpu);
+            running = 0;
             break;
         }
-        else if (run -> exit_reason == KVM_EXIT_EXCEPTION)
+
+        // Guests such as min_io_guest exit forever; stop after a fixed number of device exits
+        if (running && (run->exit_reason == KVM_EXIT_IO || run->exit_reason == KVM_EXIT_MMIO) &&
+            ++device_exits >= MAX_DEVICE_EXITS)
         {
-            // Handle exceptions
-            printf("Exception: %d\n", run->ex.exception);
-            break;
-        }
-        else if (run->exit_reason == KVM_EXIT_MMIO)
-        {
-            // Handle MMIO exits
-            printf("MMIO exit (KVM_EXIT_MMIO) at %llx\n", run->mmio.phys_addr);
-            printf("\n");
-        }
-        else if (run->exit_reason == KVM_EXIT_IO)
-        {
-             // Handle I/O exits
-            printf("VM EXIT IO (KVM_EXIT_IO).\n");
-            break;
-        }
-        else
-        {
-            // Handle unhandled exit reasons
-            printf("rip: 0x%llx\n", regs.rip);
-            printf("Unhandled exit: reason=%d\n", run->exit_reason);
-            break;
+            printf("Stopping after %d I/O/MMIO exits.\n", MAX_DEVICE_EXITS);
+            running = 0;
         }
     }
 
+    munmap(run, (size_t)vcpu_mmap_size);
+    munmap(guest_mem, guest_mem_size);
+    close(vcpu);
+    close(vm);
+    close(kvm);
     return 0;
 }
