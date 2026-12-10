@@ -1,24 +1,17 @@
-BITS 64
+; make guests && ./vmm guest.bin
+; Increments a counter stored after the code, then halts.
+; Expected: KVM_EXIT_HLT with rax = 1 (the counter's new value).
 
-section .text
-global _start
+BITS 16                 ; the vCPU starts in real mode
+ORG 0                   ; the VMM loads the image at guest physical address 0
 
 _start:
-    ; safely increment a counter (RIP-relative)
-    mov rax, [rel counter]
-    inc rax
-    mov [rel counter], rax
+    mov ax, [counter]   ; load counter (DS base is 0, so this is its physical address)
+    inc ax
+    mov [counter], ax   ; store it back
 
-    ; halt execution cleanly
-    hlt
+    hlt                 ; halt execution cleanly (KVM_EXIT_HLT)
+    jmp _start          ; never reached: the VMM stops at the first HLT
 
-    ; just in case: trigger #UD if RIP goes past `hlt`
-    ud2                 ; undefined instruction causes KVM_EXIT_EXCEPTION
-
-    ; pad with more ud2 to trap execution into unmapped area
-    times 32 db 0x0f, 0x0b
-
-section .data
 counter:
-    dq 0
-
+    dw 0

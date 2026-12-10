@@ -1,28 +1,20 @@
-;nasm -f bin min_guest.S -o guest.bin
-;./vmm guest.bin
+; make guests && ./vmm halting_guest.bin
+; Sums 1..100 in a loop, then halts.
+; Expected: KVM_EXIT_HLT with rax = 0x13ba (5050).
 
-BITS 64
-
-section .text
-global _start
+BITS 16                 ; the vCPU starts in real mode
+ORG 0                   ; the VMM loads the image at guest physical address 0
 
 _start:
-    xor rax, rax        ; rax = 0 (accumulator)
-    mov rcx, 1          ; rcx = 1 (counter)
+    xor ax, ax          ; ax = 0 (accumulator)
+    mov cx, 1           ; cx = 1 (counter)
 
 .loop:
-    add rax, rcx        ; rax += rcx
-    inc rcx             ; rcx++
-    cmp rcx, 101        ; reached 101?
+    add ax, cx          ; ax += cx
+    inc cx              ; cx++
+    cmp cx, 101         ; reached 101?
     jne .loop           ; if not, repeat
 
-    ; after loop, rax contains 1+2+...+100 = 5050
+    ; after loop, ax contains 1+2+...+100 = 5050
 
-    hlt                 ; exit VM cleanly (causes KVM_EXIT_HLT)
-
-    ; Optional safety padding: if execution runs beyond, cause #UD
-    ud2                 ; undefined instruction
-
-    times 64 db 0x0f, 0x0b ; more ud2 padding
-
-section .data
+    hlt                 ; exit VM cleanly (KVM_EXIT_HLT)

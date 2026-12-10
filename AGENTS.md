@@ -8,8 +8,8 @@
 
 ## Build, Test, and Development Commands
 - `make` builds a statically linked `vmm` (gcc, `-O2 -Wall -static`).
-- `nasm -f bin halting_guest.S -o guest.bin` assembles a guest; switch the source file to try variants.
-- `sudo ./vmm guest.bin` launches the VM; omit the argument to load the default `./guest.bin`. The monitor auto-sizes guest memory to the image rounded to 4 KiB.
+- `make guests` assembles every guest (16-bit real-mode code, `BITS 16`/`ORG 0`) into a padded `*.bin`; `make run GUEST=io_guest` builds and launches one.
+- `./vmm io_guest.bin` (or `sudo ./vmm …` outside the `kvm` group) launches the VM; omit the argument to load the default `./guest.bin`. The monitor auto-sizes guest memory to the image rounded to 4 KiB.
 - `make clean` removes the monitor binary and stale build artifacts.
 
 ## Coding Style & Naming Conventions
